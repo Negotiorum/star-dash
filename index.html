@@ -1,0 +1,1548 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Star Dash — Carrera Espacial</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #000;
+    overflow: hidden;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    touch-action: none;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    margin: 0 auto;
+    background: #05050f;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+// ============================================================
+//  STAR DASH — Carrera Espacial 2D
+// ============================================================
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// --- Responsive sizing ---
+function resizeCanvas() {
+  const maxW = 520, maxH = 900;
+  const ratio = maxW / maxH;
+  let w = window.innerWidth;
+  let h = window.innerHeight;
+  if (w / h > ratio) { w = h * ratio; }
+  else { h = w / ratio; }
+  canvas.width = Math.min(Math.floor(w), maxW);
+  canvas.height = Math.min(Math.floor(h), maxH);
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// --- Constants ---
+const TRACK_LENGTH = 22000;
+const FINISH_Y = 200;
+const SHIP_W = 28;
+const SHIP_H = 38;
+const BASE_SPEED = 2.8;
+const BOOST_SPEED = 9.5;
+const BOOST_DURATION = 50;
+const LATERAL_SPEED = 5.5;
+const LATERAL_FRICTION = 0.88;
+const GRAVITY_RANGE = 90;
+const GRAVITY_STRENGTH = 0.25;
+const STAR_BOUNCE_VY = -14;
+const STAR_BOUNCE_PARTICLE_COUNT = 24;
+
+// --- Game states ---
+const STATE_SPLASH = -1;
+const STATE_MENU = 0;
+const STATE_PLAYING = 1;
+const STATE_DEAD = 2;
+const STATE_WIN = 3;
+
+// --- Color palettes for ship ---
+const SHIP_COLORS = [
+  { name: 'Cian', primary: '#00e5ff', accent: '#006064', flame: '#00bcd4' },
+  { name: 'Rojo', primary: '#ff1744', accent: '#880e4f', flame: '#ff5252' },
+  { name: 'Verde', primary: '#00e676', accent: '#1b5e20', flame: '#69f0ae' },
+  { name: 'Naranja', primary: '#ff9100', accent: '#e65100', flame: '#ffab40' },
+  { name: 'Rosa', primary: '#f50057', accent: '#880e4f', flame: '#ff4081' },
+  { name: 'Amarillo', primary: '#ffea00', accent: '#f57f17', flame: '#fff176' },
+  { name: 'Violeta', primary: '#d500f9', accent: '#4a148c', flame: '#ea80fc' },
+  { name: 'Blanco', primary: '#ffffff', accent: '#90a4ae', flame: '#e0e0e0' },
+];
+
+// --- Game variables ---
+let state = STATE_SPLASH;
+let splashTimer = 0;
+let selectedColor = 0;
+let hoveredColor = -1;
+
+let ship, camera, track, particles, texts, shakeTimer, shakeIntensity;
+let bgStars = [];
+let bgStarsFar = [];
+let frameCount = 0;
+let raceTime = 0;
+let bestTime = null;
+let score = 0;
+let starCombo = 0;
+let leaderboard = loadLeaderboard();
+
+// --- Leaderboard (localStorage) ---
+function loadLeaderboard() {
+  try {
+    const data = localStorage.getItem('stardash_leaderboard');
+    return data ? JSON.parse(data) : [];
+  } catch (e) { return []; }
+}
+
+function saveToLeaderboard(newScore, time) {
+  leaderboard.push({ score: newScore, time, date: Date.now() });
+  leaderboard.sort((a, b) => b.score - a.score);
+  leaderboard = leaderboard.slice(0, 10);
+  try { localStorage.setItem('stardash_leaderboard', JSON.stringify(leaderboard)); } catch (e) {}
+}
+
+// --- Input ---
+let keys = {};
+let touchLeft = false;
+let touchRight = false;
+
+// --- Background stars (parallax) ---
+function generateBgStars() {
+  bgStars = [];
+  bgStarsFar = [];
+  for (let i = 0; i < 120; i++) {
+    bgStars.push({
+      x: Math.random() * 600,
+      y: Math.random() * TRACK_LENGTH,
+      r: Math.random() * 1.5 + 0.5,
+      bright: Math.random()
+    });
+  }
+  for (let i = 0; i < 60; i++) {
+    bgStarsFar.push({
+      x: Math.random() * 600,
+      y: Math.random() * TRACK_LENGTH,
+      r: Math.random() * 0.8 + 0.3,
+      bright: Math.random()
+    });
+  }
+}
+
+// --- Track generation ---
+function generateTrack() {
+  track = { meteorites: [], planets: [], stars: [], zones: [] };
+  const cw = canvas.width;
+  const margin = 50;
+
+  // --- Place a welcome star near start ---
+  track.stars.push({
+    x: cw / 2,
+    y: TRACK_LENGTH - 450,
+    r: 18,
+    glow: 0,
+    used: false,
+    cooldown: 0,
+    pulsePhase: 0
+  });
+
+  // --- Place stars (trampolines) ---
+  for (let y = TRACK_LENGTH - 800; y > FINISH_Y + 300; y -= randomInt(550, 900)) {
+    track.stars.push({
+      x: randomInt(margin, cw - margin),
+      y: y,
+      r: randomInt(14, 20),
+      glow: 0,
+      used: false,
+      cooldown: 0,
+      pulsePhase: Math.random() * Math.PI * 2
+    });
+  }
+
+  // --- Place meteorites (safe zone for first 1200 units) ---
+  for (let y = TRACK_LENGTH - 1400; y > FINISH_Y + 200; y -= randomInt(280, 550)) {
+    const count = randomInt(1, 2);
+    for (let i = 0; i < count; i++) {
+      const r = randomInt(8, 22);
+      track.meteorites.push({
+        x: randomInt(margin + r, cw - margin - r),
+        y: y + randomInt(-40, 40),
+        r: r,
+        vx: (Math.random() - 0.5) * 1.2,
+        vy: (Math.random() - 0.5) * 0.5,
+        rotation: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 0.04,
+        jagged: generateJaggedShape(8, r)
+      });
+    }
+  }
+
+  // --- Place planets (with gravity) ---
+  for (let y = TRACK_LENGTH - 3000; y > FINISH_Y + 600; y -= randomInt(1600, 2500)) {
+    const r = randomInt(30, 45);
+    track.planets.push({
+      x: randomInt(margin + r + 20, cw - margin - r - 20),
+      y: y,
+      r: r,
+      color: ['#5c6bc0', '#ef5350', '#ab47bc', '#26a69a', '#ff7043'][randomInt(0, 4)],
+      ringColor: ['#7986cb', '#e57373', '#ce93d8', '#80cbc4', '#ffab91'][randomInt(0, 4)],
+      hasRing: Math.random() > 0.4,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+}
+
+function generateJaggedShape(points, radius) {
+  const shape = [];
+  for (let i = 0; i < points; i++) {
+    const angle = (i / points) * Math.PI * 2;
+    const r = radius * (0.7 + Math.random() * 0.5);
+    shape.push({ angle, r });
+  }
+  return shape;
+}
+
+// --- Ship ---
+function createShip() {
+  return {
+    x: canvas.width / 2,
+    y: TRACK_LENGTH - 150,
+    vx: 0,
+    vy: -BASE_SPEED,
+    baseSpeed: BASE_SPEED,
+    boosted: false,
+    boostTimer: 0,
+    boostTrail: [],
+    alive: true,
+    invincible: 0,
+    tilt: 0
+  };
+}
+
+// --- Camera ---
+function createCamera() {
+  return { y: TRACK_LENGTH - canvas.height };
+}
+
+// --- Particles ---
+function spawnParticles(x, y, color, count, speed, life) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = Math.random() * speed + speed * 0.3;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: life * (0.5 + Math.random() * 0.5),
+      maxLife: life,
+      color,
+      r: Math.random() * 3 + 1
+    });
+  }
+}
+
+function spawnText(x, y, text, color, size) {
+  texts.push({ x, y, text, color, size, life: 60, maxLife: 60 });
+}
+
+// --- Initialize game ---
+function initGame() {
+  ship = createShip();
+  camera = createCamera();
+  particles = [];
+  texts = [];
+  shakeTimer = 0;
+  shakeIntensity = 0;
+  frameCount = 0;
+  raceTime = 0;
+  score = 0;
+  starCombo = 0;
+  ship._lastY = ship.y;
+  ship._distScore = 0;
+  generateBgStars();
+  generateTrack();
+  state = STATE_PLAYING;
+}
+
+// --- Update ---
+function update() {
+  frameCount++;
+
+  if (state === STATE_MENU) {
+    updateMenu();
+    return;
+  }
+  if (state === STATE_SPLASH) {
+    splashTimer++;
+    if (splashTimer > 180) state = STATE_MENU; // 3 seconds
+    return;
+  }
+  if (state === STATE_DEAD) {
+    shakeTimer = 0;
+    shakeIntensity = 0;
+    // Save score on death (once)
+    if (!ship._scoreSaved) {
+      if (score > 0) saveToLeaderboard(score, raceTime);
+      ship._scoreSaved = true;
+    }
+    // Auto return to menu after short delay
+    if (!ship._deathTimer) ship._deathTimer = 0;
+    ship._deathTimer++;
+    if (ship._deathTimer > 120) state = STATE_MENU; // 2 seconds
+    return;
+  }
+  if (state === STATE_WIN) return;
+
+  raceTime += 1 / 60;
+
+  // --- Ship lateral movement ---
+  let inputDir = 0;
+  if (keys['ArrowLeft'] || keys['a'] || keys['A'] || touchLeft) inputDir = -1;
+  if (keys['ArrowRight'] || keys['d'] || keys['D'] || touchRight) inputDir = 1;
+
+  ship.vx += inputDir * 1.0;
+  ship.vx *= LATERAL_FRICTION;
+  ship.tilt += (inputDir * 0.3 - ship.tilt) * 0.15;
+
+  // --- Boost ---
+  if (ship.boosted) {
+    ship.boostTimer--;
+    ship.vy = -BOOST_SPEED;
+    if (ship.boostTimer <= 0) {
+      ship.boosted = false;
+      ship.vy = -ship.baseSpeed;
+      starCombo = 0;
+    }
+    // Trail
+    if (frameCount % 2 === 0) {
+      ship.boostTrail.push({ x: ship.x, y: ship.y + SHIP_H / 2, life: 20 });
+    }
+  } else {
+    ship.vy += (-ship.baseSpeed - ship.vy) * 0.05;
+  }
+
+  // --- Planet gravity ---
+  for (const p of track.planets) {
+    const dx = p.x - ship.x;
+    const dy = p.y - ship.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < GRAVITY_RANGE + p.r && dist > p.r) {
+      const force = GRAVITY_STRENGTH * (1 - (dist - p.r) / GRAVITY_RANGE);
+      ship.vx += (dx / dist) * force;
+      ship.vy += (dy / dist) * force * 0.5;
+    }
+  }
+
+  // --- Move ship ---
+  ship.x += ship.vx;
+  ship.y += ship.vy;
+
+  // --- Boundaries ---
+  if (ship.x < SHIP_W / 2) { ship.x = SHIP_W / 2; ship.vx = Math.abs(ship.vx) * 0.5; }
+  if (ship.x > canvas.width - SHIP_W / 2) { ship.x = canvas.width - SHIP_W / 2; ship.vx = -Math.abs(ship.vx) * 0.5; }
+
+  // --- Invincibility ---
+  if (ship.invincible > 0) ship.invincible--;
+
+  // --- Star collisions (trampolines) ---
+  for (const s of track.stars) {
+    if (s.cooldown > 0) { s.cooldown--; continue; }
+    const dx = ship.x - s.x;
+    const dy = ship.y - s.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < s.r + 18) {
+      // BOUNCE!
+      ship.vy = STAR_BOUNCE_VY;
+      ship.boosted = true;
+      ship.boostTimer = BOOST_DURATION;
+      ship.invincible = 30;
+      s.glow = 1;
+      s.cooldown = 40;
+
+      // Scoring — combo multiplier
+      starCombo++;
+      const pts = 100 * starCombo;
+      score += pts;
+
+      // Particles explosion
+      const col = SHIP_COLORS[selectedColor].primary;
+      spawnParticles(s.x, s.y, '#ffffff', STAR_BOUNCE_PARTICLE_COUNT, 6, 35);
+      spawnParticles(s.x, s.y, col, 12, 4, 25);
+      spawnParticles(s.x, s.y, '#ffeb3b', 8, 8, 20);
+
+      // Text
+      const boostTexts = ['BOOST!', 'TURBO!', 'WARP!', 'ZOOM!', 'HYPER!'];
+      spawnText(s.x, s.y - 30, boostTexts[randomInt(0, boostTexts.length - 1)], '#ffeb3b', 32);
+      spawnText(s.x, s.y + 25, '+' + pts + (starCombo > 1 ? ' x' + starCombo : ''), '#ffffff', 20);
+
+      // Screen shake
+      shakeTimer = 12;
+      shakeIntensity = 8;
+    }
+    if (s.glow > 0) s.glow *= 0.95;
+  }
+
+  // --- Meteorite collisions ---
+  if (ship.invincible <= 0) {
+    for (const m of track.meteorites) {
+      const dx = ship.x - m.x;
+      const dy = ship.y - m.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < m.r + 14) {
+        // DEATH
+        ship.alive = false;
+        state = STATE_DEAD;
+        spawnParticles(ship.x, ship.y, SHIP_COLORS[selectedColor].primary, 30, 5, 40);
+        spawnParticles(ship.x, ship.y, '#ff5722', 20, 4, 30);
+        shakeTimer = 20;
+        shakeIntensity = 12;
+        return;
+      }
+    }
+  }
+
+  // --- Planet body collision ---
+  if (ship.invincible <= 0) {
+    for (const p of track.planets) {
+      const dx = ship.x - p.x;
+      const dy = ship.y - p.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < p.r + 12) {
+        ship.alive = false;
+        state = STATE_DEAD;
+        spawnParticles(ship.x, ship.y, SHIP_COLORS[selectedColor].primary, 30, 5, 40);
+        spawnParticles(ship.x, ship.y, '#ff5722', 20, 4, 30);
+        shakeTimer = 20;
+        shakeIntensity = 12;
+        return;
+      }
+    }
+  }
+
+  // --- Meteorite rotation only (static position) ---
+  for (const m of track.meteorites) {
+    m.rotation += m.rotSpeed;
+  }
+
+  // --- Check finish line ---
+  if (ship.y <= FINISH_Y) {
+    state = STATE_WIN;
+    // Bonus points for finishing: time bonus
+    const timeBonus = Math.max(0, Math.floor((300 - raceTime) * 10));
+    score += timeBonus;
+    if (bestTime === null || raceTime < bestTime) bestTime = raceTime;
+    saveToLeaderboard(score, raceTime);
+    spawnParticles(canvas.width / 2, FINISH_Y, '#ffeb3b', 50, 7, 50);
+    spawnParticles(canvas.width / 2, FINISH_Y, '#00e5ff', 30, 5, 40);
+  }
+
+  // --- Camera ---
+  const targetCamY = ship.y - canvas.height * 0.65;
+  camera.y += (targetCamY - camera.y) * 0.1;
+
+  // --- Distance & time scoring ---
+  const distTraveled = ship._lastY - ship.y;
+  if (distTraveled > 0) {
+    ship._distScore += distTraveled;
+    // 1 point per 10 units traveled
+    const distPts = Math.floor(ship._distScore / 10);
+    if (distPts > 0) {
+      score += distPts;
+      ship._distScore -= distPts * 10;
+    }
+  }
+  ship._lastY = ship.y;
+  // 1 point per second survived
+  if (frameCount % 60 === 0) {
+    score += 1;
+  }
+
+  // --- Update particles ---
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vx *= 0.97;
+    p.vy *= 0.97;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // --- Update texts ---
+  for (let i = texts.length - 1; i >= 0; i--) {
+    texts[i].y -= 1.2;
+    texts[i].life--;
+    if (texts[i].life <= 0) texts.splice(i, 1);
+  }
+
+  // --- Update boost trail ---
+  for (let i = ship.boostTrail.length - 1; i >= 0; i--) {
+    ship.boostTrail[i].life--;
+    if (ship.boostTrail[i].life <= 0) ship.boostTrail.splice(i, 1);
+  }
+
+  // --- Screen shake ---
+  if (shakeTimer > 0) shakeTimer--;
+}
+
+function updateMenu() {
+  // Menu animations handled in draw
+}
+
+// ============================================================
+//  DRAW
+// ============================================================
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (state === STATE_SPLASH) {
+    drawSplash();
+    return;
+  }
+  if (state === STATE_MENU) {
+    drawMenu();
+    return;
+  }
+
+  // --- Screen shake ---
+  let sx = 0, sy = 0;
+  if (shakeTimer > 0) {
+    sx = (Math.random() - 0.5) * shakeIntensity * (shakeTimer / 12);
+    sy = (Math.random() - 0.5) * shakeIntensity * (shakeTimer / 12);
+  }
+
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  drawBackground();
+  drawTrack();
+  if (ship.alive) drawShip();
+  drawParticles();
+  drawTexts();
+  drawHUD();
+
+  ctx.restore();
+
+  if (state === STATE_DEAD) drawDeathScreen();
+  if (state === STATE_WIN) drawWinScreen();
+}
+
+function drawBackground() {
+  // Gradient background
+  const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  grad.addColorStop(0, '#05051a');
+  grad.addColorStop(0.5, '#0a0a2e');
+  grad.addColorStop(1, '#0f0520');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Far stars (slow parallax)
+  ctx.globalAlpha = 0.4;
+  for (const s of bgStarsFar) {
+    const screenY = s.y - camera.y * 0.3;
+    const modY = ((screenY % canvas.height) + canvas.height) % canvas.height;
+    ctx.fillStyle = `rgba(180,180,220,${0.3 + s.bright * 0.5})`;
+    ctx.beginPath();
+    ctx.arc(s.x % canvas.width, modY, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Near stars (faster parallax)
+  ctx.globalAlpha = 0.7;
+  for (const s of bgStars) {
+    const screenY = s.y - camera.y * 0.6;
+    const modY = ((screenY % canvas.height) + canvas.height) % canvas.height;
+    const twinkle = 0.5 + Math.sin(frameCount * 0.05 + s.bright * 10) * 0.3;
+    ctx.fillStyle = `rgba(220,220,255,${twinkle})`;
+    ctx.beginPath();
+    ctx.arc(s.x % canvas.width, modY, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawTrack() {
+  const cw = canvas.width;
+  const ch = canvas.height;
+
+  // --- Finish line ---
+  const finishScreenY = FINISH_Y - camera.y;
+  if (finishScreenY > -50 && finishScreenY < ch + 50) {
+    // Checkered pattern
+    const sqSize = 16;
+    for (let bx = 0; bx < cw; bx += sqSize) {
+      for (let row = 0; row < 2; row++) {
+        const isWhite = ((bx / sqSize + row) % 2 === 0);
+        ctx.fillStyle = isWhite ? '#ffffff' : '#222222';
+        ctx.fillRect(bx, finishScreenY + row * sqSize - sqSize, sqSize, sqSize);
+      }
+    }
+    ctx.fillStyle = '#ffeb3b';
+    ctx.font = 'bold 20px "Segoe UI", Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('META', cw / 2, finishScreenY - 24);
+  }
+
+  // --- Start line ---
+  const startY = TRACK_LENGTH - 80;
+  const startScreenY = startY - camera.y;
+  if (startScreenY > -50 && startScreenY < ch + 50) {
+    ctx.strokeStyle = '#00e5ff';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 6]);
+    ctx.beginPath();
+    ctx.moveTo(0, startScreenY);
+    ctx.lineTo(cw, startScreenY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = 'bold 16px "Segoe UI", Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('INICIO', cw / 2, startScreenY + 22);
+  }
+
+  // --- Stars (trampolines) ---
+  for (const s of track.stars) {
+    const sy = s.y - camera.y;
+    if (sy < -60 || sy > ch + 60) continue;
+
+    const pulse = Math.sin(frameCount * 0.08 + s.pulsePhase) * 0.15 + 1;
+    const drawR = s.r * pulse;
+
+    // Outer glow
+    const glowR = drawR + 15 + s.glow * 30;
+    const grd = ctx.createRadialGradient(s.x, sy, drawR * 0.3, s.x, sy, glowR);
+    grd.addColorStop(0, `rgba(255,235,59,${0.4 + s.glow * 0.6})`);
+    grd.addColorStop(0.5, `rgba(255,193,7,${0.15 + s.glow * 0.3})`);
+    grd.addColorStop(1, 'rgba(255,193,7,0)');
+    ctx.fillStyle = grd;
+    ctx.beginPath();
+    ctx.arc(s.x, sy, glowR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Star shape
+    drawStar5(s.x, sy, drawR * 0.5, drawR, '#ffeb3b', '#fff9c4');
+
+    // Center bright spot
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(s.x, sy, drawR * 0.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // --- Planets ---
+  for (const p of track.planets) {
+    const py = p.y - camera.y;
+    if (py < -100 || py > ch + 100) continue;
+
+    // Gravity field indicator
+    ctx.strokeStyle = `rgba(255,255,255,0.06)`;
+    ctx.lineWidth = 1;
+    for (let ring = 1; ring <= 3; ring++) {
+      const rr = p.r + (GRAVITY_RANGE / 3) * ring;
+      ctx.beginPath();
+      ctx.arc(p.x, py, rr, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Planet body
+    const pgrd = ctx.createRadialGradient(p.x - p.r * 0.3, py - p.r * 0.3, p.r * 0.1, p.x, py, p.r);
+    pgrd.addColorStop(0, lightenColor(p.color, 40));
+    pgrd.addColorStop(0.7, p.color);
+    pgrd.addColorStop(1, darkenColor(p.color, 40));
+    ctx.fillStyle = pgrd;
+    ctx.beginPath();
+    ctx.arc(p.x, py, p.r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ring
+    if (p.hasRing) {
+      ctx.save();
+      ctx.translate(p.x, py);
+      ctx.scale(1, 0.35);
+      ctx.strokeStyle = p.ringColor;
+      ctx.lineWidth = 3;
+      ctx.globalAlpha = 0.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, p.r + 15, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, p.r + 22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.restore();
+    }
+
+    // Warning icon
+    ctx.fillStyle = 'rgba(255,100,100,0.6)';
+    ctx.font = '12px "Segoe UI", Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('⚠ GRAVEDAD', p.x, py - p.r - 12);
+  }
+
+  // --- Meteorites ---
+  for (const m of track.meteorites) {
+    const my = m.y - camera.y;
+    if (my < -60 || my > ch + 60) continue;
+
+    ctx.save();
+    ctx.translate(m.x, my);
+    ctx.rotate(m.rotation);
+
+    // Draw jagged meteorite
+    ctx.beginPath();
+    const pts = m.jagged;
+    ctx.moveTo(Math.cos(pts[0].angle) * pts[0].r, Math.sin(pts[0].angle) * pts[0].r);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(Math.cos(pts[i].angle) * pts[i].r, Math.sin(pts[i].angle) * pts[i].r);
+    }
+    ctx.closePath();
+
+    const mgrd = ctx.createRadialGradient(-3, -3, 2, 0, 0, m.r);
+    mgrd.addColorStop(0, '#8d6e63');
+    mgrd.addColorStop(0.5, '#5d4037');
+    mgrd.addColorStop(1, '#3e2723');
+    ctx.fillStyle = mgrd;
+    ctx.fill();
+    ctx.strokeStyle = '#4e342e';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Crater details
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath();
+    ctx.arc(m.r * 0.2, -m.r * 0.15, m.r * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(-m.r * 0.25, m.r * 0.2, m.r * 0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+}
+
+function drawShip() {
+  const sx = ship.x;
+  const sy = ship.y - camera.y;
+  const col = SHIP_COLORS[selectedColor];
+
+  // --- Boost trail ---
+  if (ship.boosted) {
+    for (const t of ship.boostTrail) {
+      const ty = t.y - camera.y;
+      const alpha = t.life / 20;
+      ctx.fillStyle = `rgba(255,235,59,${alpha * 0.4})`;
+      ctx.beginPath();
+      ctx.arc(t.x, ty, 6 * alpha, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(ship.tilt);
+
+  // --- Engine flame ---
+  const flameH = ship.boosted ? 30 + Math.random() * 20 : 12 + Math.random() * 8;
+  const flameW = ship.boosted ? 14 : 8;
+  const flameGrd = ctx.createLinearGradient(0, SHIP_H / 2, 0, SHIP_H / 2 + flameH);
+  flameGrd.addColorStop(0, col.flame);
+  flameGrd.addColorStop(0.4, ship.boosted ? '#ffeb3b' : col.flame);
+  flameGrd.addColorStop(1, 'rgba(255,100,0,0)');
+  ctx.fillStyle = flameGrd;
+  ctx.beginPath();
+  ctx.moveTo(-flameW / 2, SHIP_H / 2 - 2);
+  ctx.lineTo(flameW / 2, SHIP_H / 2 - 2);
+  ctx.lineTo(0, SHIP_H / 2 + flameH);
+  ctx.closePath();
+  ctx.fill();
+
+  // Extra side flames when boosted
+  if (ship.boosted) {
+    const sf = 8 + Math.random() * 10;
+    ctx.fillStyle = `rgba(255,235,59,0.6)`;
+    ctx.beginPath();
+    ctx.moveTo(-6, SHIP_H / 2 - 4);
+    ctx.lineTo(-12, SHIP_H / 2 + sf);
+    ctx.lineTo(-2, SHIP_H / 2 - 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(6, SHIP_H / 2 - 4);
+    ctx.lineTo(12, SHIP_H / 2 + sf);
+    ctx.lineTo(2, SHIP_H / 2 - 2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // --- Ship body ---
+  // Glow when boosted
+  if (ship.boosted) {
+    ctx.shadowColor = col.primary;
+    ctx.shadowBlur = 25;
+  }
+
+  // Main body
+  ctx.fillStyle = col.primary;
+  ctx.beginPath();
+  ctx.moveTo(0, -SHIP_H / 2);               // nose
+  ctx.lineTo(-SHIP_W / 2, SHIP_H / 3);      // left
+  ctx.lineTo(-SHIP_W / 4, SHIP_H / 2);      // left bottom
+  ctx.lineTo(SHIP_W / 4, SHIP_H / 2);       // right bottom
+  ctx.lineTo(SHIP_W / 2, SHIP_H / 3);       // right
+  ctx.closePath();
+  ctx.fill();
+
+  // Accent stripe
+  ctx.fillStyle = col.accent;
+  ctx.beginPath();
+  ctx.moveTo(0, -SHIP_H / 2 + 6);
+  ctx.lineTo(-4, SHIP_H / 4);
+  ctx.lineTo(4, SHIP_H / 4);
+  ctx.closePath();
+  ctx.fill();
+
+  // Cockpit
+  ctx.fillStyle = '#e0f7fa';
+  ctx.beginPath();
+  ctx.ellipse(0, -SHIP_H / 6, 5, 7, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.beginPath();
+  ctx.ellipse(-1.5, -SHIP_H / 6 - 2, 2, 3, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Wings
+  ctx.fillStyle = col.accent;
+  // Left wing
+  ctx.beginPath();
+  ctx.moveTo(-SHIP_W / 2, SHIP_H / 3);
+  ctx.lineTo(-SHIP_W / 2 - 8, SHIP_H / 2 + 4);
+  ctx.lineTo(-SHIP_W / 4, SHIP_H / 2);
+  ctx.closePath();
+  ctx.fill();
+  // Right wing
+  ctx.beginPath();
+  ctx.moveTo(SHIP_W / 2, SHIP_H / 3);
+  ctx.lineTo(SHIP_W / 2 + 8, SHIP_H / 2 + 4);
+  ctx.lineTo(SHIP_W / 4, SHIP_H / 2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.shadowBlur = 0;
+
+  // Invincibility flicker
+  if (ship.invincible > 0 && frameCount % 4 < 2) {
+    ctx.globalAlpha = 0.3;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, SHIP_W, SHIP_H * 0.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const py = p.y - camera.y;
+    const alpha = p.life / p.maxLife;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, py, p.r * alpha, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawTexts() {
+  for (const t of texts) {
+    const ty = t.y - camera.y;
+    const alpha = t.life / t.maxLife;
+    const scale = 1 + (1 - alpha) * 0.5;
+    ctx.save();
+    ctx.translate(t.x, ty);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = t.color;
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.font = `bold ${t.size}px "Segoe UI", Arial`;
+    ctx.textAlign = 'center';
+    ctx.strokeText(t.text, 0, 0);
+    ctx.fillText(t.text, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  const ch = canvas.height;
+  const cw = canvas.width;
+
+  // Timer
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(cw - 110, 10, 100, 32);
+  ctx.strokeStyle = '#00e5ff';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cw - 110, 10, 100, 32);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 16px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText(formatTime(raceTime), cw - 60, 32);
+
+  // Score
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(cw - 110, 48, 100, 26);
+  ctx.strokeStyle = '#ffeb3b';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cw - 110, 48, 100, 26);
+  ctx.fillStyle = '#ffeb3b';
+  ctx.font = 'bold 14px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText(score + ' PTS', cw - 60, 66);
+
+  // Combo indicator
+  if (starCombo > 1) {
+    ctx.fillStyle = '#ff9100';
+    ctx.font = 'bold 13px "Segoe UI", Arial';
+    ctx.fillText('COMBO x' + starCombo, cw - 60, 88);
+  }
+
+  // Progress bar
+  const progress = 1 - (ship.y - FINISH_Y) / (TRACK_LENGTH - 150 - FINISH_Y);
+  const barH = ch - 40;
+  const barX = 12;
+  const barW = 8;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.1)';
+  ctx.fillRect(barX, 20, barW, barH);
+
+  const barGrd = ctx.createLinearGradient(0, 20 + barH, 0, 20);
+  barGrd.addColorStop(0, '#f44336');
+  barGrd.addColorStop(0.5, '#ffeb3b');
+  barGrd.addColorStop(1, '#00e676');
+  ctx.fillStyle = barGrd;
+  ctx.fillRect(barX, 20 + barH * (1 - Math.max(0, Math.min(1, progress))), barW, barH * Math.max(0, Math.min(1, progress)));
+
+  // Ship indicator on bar
+  const indY = 20 + barH * (1 - Math.max(0, Math.min(1, progress)));
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(barX + barW + 2, indY);
+  ctx.lineTo(barX + barW + 8, indY - 4);
+  ctx.lineTo(barX + barW + 8, indY + 4);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '10px "Segoe UI", Arial';
+  ctx.textAlign = 'left';
+  ctx.fillText('META', barX, 16);
+
+  // Boost indicator
+  if (ship.boosted) {
+    const bAlpha = 0.5 + Math.sin(frameCount * 0.3) * 0.3;
+    ctx.fillStyle = `rgba(255,235,59,${bAlpha})`;
+    ctx.font = 'bold 20px "Segoe UI", Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('BOOST ACTIVO', cw / 2 - 30, 32);
+  }
+}
+
+// --- SPLASH SCREEN ---
+function drawSplash() {
+  const cw = canvas.width;
+  const ch = canvas.height;
+
+  // Background
+  const grad = ctx.createLinearGradient(0, 0, 0, ch);
+  grad.addColorStop(0, '#020010');
+  grad.addColorStop(0.5, '#080028');
+  grad.addColorStop(1, '#020010');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, cw, ch);
+
+  // Subtle stars
+  for (let i = 0; i < 50; i++) {
+    const x = (Math.sin(i * 7.3 + frameCount * 0.003) * 0.5 + 0.5) * cw;
+    const y = (Math.cos(i * 13.1 + frameCount * 0.002) * 0.5 + 0.5) * ch;
+    const twinkle = 0.2 + Math.sin(frameCount * 0.04 + i) * 0.2;
+    ctx.fillStyle = `rgba(180,180,255,${twinkle})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fade in effect
+  const alpha = Math.min(1, splashTimer / 40);
+  ctx.globalAlpha = alpha;
+
+  // Main credit text
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 3;
+  ctx.font = 'bold 22px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.strokeText('Un juego creado por', cw / 2, ch / 2 - 55);
+  ctx.fillText('Un juego creado por', cw / 2, ch / 2 - 55);
+
+  // Brothers name - big and glowing
+  const namePulse = 1 + Math.sin(frameCount * 0.05) * 0.03;
+  ctx.save();
+  ctx.translate(cw / 2, ch / 2 + 10);
+  ctx.scale(namePulse, namePulse);
+  ctx.shadowColor = '#00e5ff';
+  ctx.shadowBlur = 20;
+  ctx.fillStyle = '#00e5ff';
+  ctx.strokeStyle = '#003';
+  ctx.lineWidth = 4;
+  ctx.font = 'bold 30px "Segoe UI", Arial';
+  ctx.strokeText('HERMANOS', 0, -15);
+  ctx.fillText('HERMANOS', 0, -15);
+  ctx.font = 'bold 26px "Segoe UI", Arial';
+  ctx.strokeText('BERMUDEZ GIRALDO', 0, 25);
+  ctx.fillText('BERMUDEZ GIRALDO', 0, 25);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // Decorative line
+  ctx.strokeStyle = '#00e5ff';
+  ctx.lineWidth = 2;
+  ctx.globalAlpha = alpha * 0.5;
+  const lineW = 160;
+  ctx.beginPath();
+  ctx.moveTo(cw / 2 - lineW, ch / 2 - 75);
+  ctx.lineTo(cw / 2 + lineW, ch / 2 - 75);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cw / 2 - lineW, ch / 2 + 60);
+  ctx.lineTo(cw / 2 + lineW, ch / 2 + 60);
+  ctx.stroke();
+
+  // Skip hint (appears after 1.5s)
+  if (splashTimer > 90) {
+    const hintAlpha = Math.min(1, (splashTimer - 90) / 30) * 0.5;
+    ctx.globalAlpha = hintAlpha;
+    ctx.fillStyle = '#aaaaaa';
+    ctx.font = '13px "Segoe UI", Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('Toca o pulsa ESPACIO para continuar', cw / 2, ch * 0.85);
+  }
+
+  ctx.globalAlpha = 1;
+}
+
+// --- MENU ---
+function drawMenu() {
+  const cw = canvas.width;
+  const ch = canvas.height;
+
+  // Animated background
+  const grad = ctx.createLinearGradient(0, 0, 0, ch);
+  grad.addColorStop(0, '#05051a');
+  grad.addColorStop(0.5, '#0a0a2e');
+  grad.addColorStop(1, '#150530');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, cw, ch);
+
+  // BG stars
+  for (let i = 0; i < 80; i++) {
+    const x = (Math.sin(i * 7.3 + frameCount * 0.002) * 0.5 + 0.5) * cw;
+    const y = (Math.cos(i * 13.1 + frameCount * 0.001) * 0.5 + 0.5) * ch;
+    const twinkle = 0.3 + Math.sin(frameCount * 0.05 + i) * 0.3;
+    ctx.fillStyle = `rgba(200,200,255,${twinkle})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 1 + Math.random() * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Title
+  ctx.save();
+  const titleY = ch * 0.12;
+  const titlePulse = 1 + Math.sin(frameCount * 0.04) * 0.03;
+  ctx.translate(cw / 2, titleY);
+  ctx.scale(titlePulse, titlePulse);
+  ctx.fillStyle = '#ffeb3b';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 4;
+  ctx.font = 'bold 42px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.strokeText('STAR DASH', 0, 0);
+  ctx.fillText('STAR DASH', 0, 0);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '16px "Segoe UI", Arial';
+  ctx.fillText('Carrera Espacial', 0, 28);
+  ctx.fillStyle = '#ffeb3b';
+  ctx.font = 'bold 11px "Segoe UI", Arial';
+  ctx.fillText('por Hermanos Bermudez Giraldo (JuMa)', 0, 46);
+  ctx.restore();
+
+  // Ship preview
+  const previewY = ch * 0.32;
+  const prevCol = SHIP_COLORS[selectedColor];
+
+  // Glow behind ship
+  const glowGrd = ctx.createRadialGradient(cw / 2, previewY, 10, cw / 2, previewY, 70);
+  glowGrd.addColorStop(0, prevCol.primary + '44');
+  glowGrd.addColorStop(1, 'transparent');
+  ctx.fillStyle = glowGrd;
+  ctx.beginPath();
+  ctx.arc(cw / 2, previewY, 70, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Draw preview ship (larger)
+  ctx.save();
+  ctx.translate(cw / 2, previewY);
+  const bob = Math.sin(frameCount * 0.05) * 4;
+  ctx.translate(0, bob);
+  ctx.scale(2.2, 2.2);
+
+  // Flame
+  const flameH = 15 + Math.random() * 8;
+  const flameGrd = ctx.createLinearGradient(0, SHIP_H / 2, 0, SHIP_H / 2 + flameH);
+  flameGrd.addColorStop(0, prevCol.flame);
+  flameGrd.addColorStop(1, 'rgba(255,100,0,0)');
+  ctx.fillStyle = flameGrd;
+  ctx.beginPath();
+  ctx.moveTo(-5, SHIP_H / 2 - 2);
+  ctx.lineTo(5, SHIP_H / 2 - 2);
+  ctx.lineTo(0, SHIP_H / 2 + flameH);
+  ctx.closePath();
+  ctx.fill();
+
+  // Body
+  ctx.fillStyle = prevCol.primary;
+  ctx.beginPath();
+  ctx.moveTo(0, -SHIP_H / 2);
+  ctx.lineTo(-SHIP_W / 2, SHIP_H / 3);
+  ctx.lineTo(-SHIP_W / 4, SHIP_H / 2);
+  ctx.lineTo(SHIP_W / 4, SHIP_H / 2);
+  ctx.lineTo(SHIP_W / 2, SHIP_H / 3);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = prevCol.accent;
+  ctx.beginPath();
+  ctx.moveTo(0, -SHIP_H / 2 + 6);
+  ctx.lineTo(-4, SHIP_H / 4);
+  ctx.lineTo(4, SHIP_H / 4);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#e0f7fa';
+  ctx.beginPath();
+  ctx.ellipse(0, -SHIP_H / 6, 5, 7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Wings
+  ctx.fillStyle = prevCol.accent;
+  ctx.beginPath();
+  ctx.moveTo(-SHIP_W / 2, SHIP_H / 3);
+  ctx.lineTo(-SHIP_W / 2 - 8, SHIP_H / 2 + 4);
+  ctx.lineTo(-SHIP_W / 4, SHIP_H / 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(SHIP_W / 2, SHIP_H / 3);
+  ctx.lineTo(SHIP_W / 2 + 8, SHIP_H / 2 + 4);
+  ctx.lineTo(SHIP_W / 4, SHIP_H / 2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+
+  // Color palettes
+  const paletteY = ch * 0.55;
+  const paletteSize = 32;
+  const gap = 12;
+  const totalW = SHIP_COLORS.length * (paletteSize + gap) - gap;
+  const startX = (cw - totalW) / 2;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '14px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('Elige el color de tu nave:', cw / 2, paletteY - 20);
+
+  for (let i = 0; i < SHIP_COLORS.length; i++) {
+    const px = startX + i * (paletteSize + gap);
+    const py = paletteY;
+
+    // Selection ring
+    if (i === selectedColor) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(px - 4, py - 4, paletteSize + 8, paletteSize + 8);
+    }
+
+    // Hover highlight
+    if (i === hoveredColor && i !== selectedColor) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.4)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(px - 2, py - 2, paletteSize + 4, paletteSize + 4);
+    }
+
+    // Color swatch
+    ctx.fillStyle = SHIP_COLORS[i].primary;
+    ctx.fillRect(px, py, paletteSize, paletteSize);
+
+    // Inner shine
+    const shineGrd = ctx.createLinearGradient(px, py, px, py + paletteSize);
+    shineGrd.addColorStop(0, 'rgba(255,255,255,0.3)');
+    shineGrd.addColorStop(1, 'rgba(0,0,0,0.2)');
+    ctx.fillStyle = shineGrd;
+    ctx.fillRect(px, py, paletteSize, paletteSize);
+  }
+
+  // Instructions
+  const instY = ch * 0.68;
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.font = '12px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('Flechas / Tocar pantalla = Mover', cw / 2, instY);
+  ctx.fillText('Rebota en estrellas = BOOST + Puntos', cw / 2, instY + 18);
+  ctx.fillText('Esquiva meteoritos y planetas', cw / 2, instY + 36);
+
+  // Top scores
+  if (leaderboard.length > 0) {
+    const lbY = instY + 58;
+    ctx.fillStyle = '#ffeb3b';
+    ctx.font = 'bold 13px "Segoe UI", Arial';
+    ctx.fillText('TOP PUNTUACIONES', cw / 2, lbY);
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.font = '11px "Segoe UI", Arial';
+    const show = Math.min(leaderboard.length, 3);
+    for (let i = 0; i < show; i++) {
+      const e = leaderboard[i];
+      ctx.fillText((i + 1) + '. ' + e.score + ' pts — ' + formatTime(e.time), cw / 2, lbY + 16 + i * 14);
+    }
+  }
+
+  // Start button
+  const btnW = 200;
+  const btnH = 50;
+  const btnX = (cw - btnW) / 2;
+  const btnY = ch * 0.85;
+  const btnPulse = 1 + Math.sin(frameCount * 0.06) * 0.04;
+
+  ctx.save();
+  ctx.translate(cw / 2, btnY + btnH / 2);
+  ctx.scale(btnPulse, btnPulse);
+  ctx.translate(-cw / 2, -(btnY + btnH / 2));
+
+  // Button glow
+  ctx.shadowColor = '#00e5ff';
+  ctx.shadowBlur = 15;
+
+  const btnGrd = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+  btnGrd.addColorStop(0, '#00bcd4');
+  btnGrd.addColorStop(1, '#006064');
+  ctx.fillStyle = btnGrd;
+  roundRect(ctx, btnX, btnY, btnW, btnH, 10);
+  ctx.fill();
+
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 22px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('INICIAR CARRERA', cw / 2, btnY + 33);
+
+  ctx.restore();
+
+}
+
+function drawDeathScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  drawParticles();
+
+  ctx.fillStyle = '#ff1744';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 3;
+  ctx.font = 'bold 36px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.strokeText('DESTRUIDA', canvas.width / 2, canvas.height / 2 - 20);
+  ctx.fillText('DESTRUIDA', canvas.width / 2, canvas.height / 2 - 20);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.font = '15px "Segoe UI", Arial';
+  ctx.fillText('Volviendo al menu...', canvas.width / 2, canvas.height / 2 + 30);
+}
+
+function drawWinScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Fireworks particles
+  drawParticles();
+
+  const bounce = Math.sin(frameCount * 0.1) * 5;
+  ctx.fillStyle = '#ffeb3b';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 4;
+  ctx.font = 'bold 40px "Segoe UI", Arial';
+  ctx.textAlign = 'center';
+  ctx.strokeText('META!', canvas.width / 2, canvas.height / 2 - 50 + bounce);
+  ctx.fillText('META!', canvas.width / 2, canvas.height / 2 - 50 + bounce);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 20px "Segoe UI", Arial';
+  ctx.fillText('Tiempo: ' + formatTime(raceTime), canvas.width / 2, canvas.height / 2 - 5);
+
+  ctx.fillStyle = '#ffeb3b';
+  ctx.font = 'bold 22px "Segoe UI", Arial';
+  ctx.fillText('Puntos: ' + score, canvas.width / 2, canvas.height / 2 + 25);
+
+  if (bestTime !== null && raceTime <= bestTime) {
+    ctx.fillStyle = '#00e676';
+    ctx.font = 'bold 16px "Segoe UI", Arial';
+    ctx.fillText('Nuevo record!', canvas.width / 2, canvas.height / 2 + 50);
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '15px "Segoe UI", Arial';
+  ctx.fillText('Toca o pulsa ESPACIO', canvas.width / 2, canvas.height / 2 + 78);
+  ctx.fillText('para jugar de nuevo', canvas.width / 2, canvas.height / 2 + 98);
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '13px "Segoe UI", Arial';
+  ctx.fillText('ESC = volver al menu', canvas.width / 2, canvas.height / 2 + 120);
+
+  // Continuous fireworks
+  if (frameCount % 10 === 0) {
+    const fx = randomInt(50, canvas.width - 50);
+    const fy = randomInt(50, canvas.height - 100);
+    const colors = ['#ff1744', '#ffeb3b', '#00e5ff', '#00e676', '#d500f9', '#ff9100'];
+    spawnParticles(fx, fy + camera.y, colors[randomInt(0, colors.length - 1)], 15, 5, 35);
+  }
+}
+
+// ============================================================
+//  HELPERS
+// ============================================================
+function drawStar5(cx, cy, innerR, outerR, fillColor, strokeColor) {
+  ctx.save();
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const angle = (i * Math.PI) / 5 - Math.PI / 2;
+    const r = i % 2 === 0 ? outerR : innerR;
+    const x = cx + Math.cos(angle) * r;
+    const y = cy + Math.sin(angle) * r;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+
+function lightenColor(hex, amount) {
+  const num = parseInt(hex.replace('#', ''), 16);
+  const r = Math.min(255, (num >> 16) + amount);
+  const g = Math.min(255, ((num >> 8) & 0xff) + amount);
+  const b = Math.min(255, (num & 0xff) + amount);
+  return `rgb(${r},${g},${b})`;
+}
+
+function darkenColor(hex, amount) {
+  const num = parseInt(hex.replace('#', ''), 16);
+  const r = Math.max(0, (num >> 16) - amount);
+  const g = Math.max(0, ((num >> 8) & 0xff) - amount);
+  const b = Math.max(0, (num & 0xff) - amount);
+  return `rgb(${r},${g},${b})`;
+}
+
+function randomInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function formatTime(t) {
+  const mins = Math.floor(t / 60);
+  const secs = Math.floor(t % 60);
+  const ms = Math.floor((t % 1) * 100);
+  return `${mins}:${String(secs).padStart(2, '0')}.${String(ms).padStart(2, '0')}`;
+}
+
+// ============================================================
+//  INPUT
+// ============================================================
+document.addEventListener('keydown', (e) => {
+  keys[e.key] = true;
+
+  if (e.key === ' ' || e.key === 'Enter') {
+    if (state === STATE_SPLASH) { state = STATE_MENU; }
+    else if (state === STATE_MENU) initGame();
+    else if (state === STATE_DEAD) { state = STATE_MENU; }
+    else if (state === STATE_WIN) initGame();
+  }
+
+  if (e.key === 'Escape') {
+    if (state === STATE_DEAD || state === STATE_WIN || state === STATE_PLAYING) {
+      state = STATE_MENU;
+    }
+  }
+
+  // Prevent default for game keys
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) {
+    e.preventDefault();
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  keys[e.key] = false;
+});
+
+// --- Touch controls ---
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  handleTouches(e.touches);
+
+  if (state === STATE_MENU) {
+    const touch = e.touches[0];
+    const rect = canvas.getBoundingClientRect();
+    const tx = (touch.clientX - rect.left) * (canvas.width / rect.width);
+    const ty = (touch.clientY - rect.top) * (canvas.height / rect.height);
+    handleMenuClick(tx, ty);
+  }
+
+  if (state === STATE_SPLASH) { state = STATE_MENU; }
+  else if (state === STATE_DEAD) { state = STATE_MENU; }
+  else if (state === STATE_WIN) { initGame(); }
+});
+
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  handleTouches(e.touches);
+});
+
+canvas.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  touchLeft = false;
+  touchRight = false;
+  if (e.touches.length > 0) handleTouches(e.touches);
+});
+
+function handleTouches(touches) {
+  touchLeft = false;
+  touchRight = false;
+  for (let i = 0; i < touches.length; i++) {
+    const rect = canvas.getBoundingClientRect();
+    const tx = (touches[i].clientX - rect.left) * (canvas.width / rect.width);
+    if (tx < canvas.width / 2) touchLeft = true;
+    else touchRight = true;
+  }
+}
+
+// --- Mouse (for menu) ---
+canvas.addEventListener('click', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+
+  if (state === STATE_MENU) {
+    handleMenuClick(mx, my);
+  }
+  if (state === STATE_SPLASH) { state = STATE_MENU; }
+  else if (state === STATE_DEAD) { state = STATE_MENU; }
+  else if (state === STATE_WIN) { initGame(); }
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  if (state !== STATE_MENU) return;
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+  handleMenuHover(mx, my);
+});
+
+function handleMenuClick(mx, my) {
+  const ch = canvas.height;
+  const cw = canvas.width;
+
+  // Check palette clicks
+  const paletteY = ch * 0.55;
+  const paletteSize = 32;
+  const gap = 12;
+  const totalW = SHIP_COLORS.length * (paletteSize + gap) - gap;
+  const startX = (cw - totalW) / 2;
+
+  for (let i = 0; i < SHIP_COLORS.length; i++) {
+    const px = startX + i * (paletteSize + gap);
+    if (mx >= px && mx <= px + paletteSize && my >= paletteY && my <= paletteY + paletteSize) {
+      selectedColor = i;
+      return;
+    }
+  }
+
+  // Check start button
+  const btnW = 200;
+  const btnH = 50;
+  const btnX = (cw - btnW) / 2;
+  const btnY = ch * 0.85;
+  if (mx >= btnX && mx <= btnX + btnW && my >= btnY && my <= btnY + btnH) {
+    initGame();
+  }
+}
+
+function handleMenuHover(mx, my) {
+  const ch = canvas.height;
+  const cw = canvas.width;
+  const paletteY = ch * 0.55;
+  const paletteSize = 32;
+  const gap = 12;
+  const totalW = SHIP_COLORS.length * (paletteSize + gap) - gap;
+  const startX = (cw - totalW) / 2;
+
+  hoveredColor = -1;
+  for (let i = 0; i < SHIP_COLORS.length; i++) {
+    const px = startX + i * (paletteSize + gap);
+    if (mx >= px && mx <= px + paletteSize && my >= paletteY && my <= paletteY + paletteSize) {
+      hoveredColor = i;
+      break;
+    }
+  }
+}
+
+// ============================================================
+//  GAME LOOP
+// ============================================================
+function gameLoop() {
+  update();
+  draw();
+  requestAnimationFrame(gameLoop);
+}
+
+generateBgStars();
+gameLoop();
+</script>
+</body>
+</html>
